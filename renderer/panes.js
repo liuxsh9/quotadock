@@ -165,6 +165,31 @@
       tick(ctx);
     }
 
+    const tipData = new WeakMap();
+
+    /** 仅在进度条被悬停显示时才构建气泡内容与定位，避免每秒对隐藏元素写 innerHTML + 读 offsetWidth 触发强制同步布局 */
+    function paintTip(bar) {
+      const tip = bar.querySelector('.ptip');
+      const info = tipData.get(bar);
+      if (!tip) return;
+      if (!info || info.pace == null) { tip.classList.remove('show'); return; }
+      const line = info.over > 0
+        ? `<span class="warn">超出预期 ${info.over.toFixed(1)} 个百分点</span>`
+        : '节奏正常';
+      const html = `预期 ≈ ${Math.round(info.pace)}% · 实际 ${info.pct}% · ${line}` +
+        '<small>幽灵段 = 按时间均摊，此刻应已用的量</small>' +
+        (info.over > 0 ? '<small>红色段 = 实际超出预期的那部分</small>' : '');
+      if (tip._lastHtml !== html) {
+        tip._lastHtml = html;
+        tip.innerHTML = html;
+      }
+      // 用气泡实际宽度钳制：translateX(-50%) 居中时完整留在 bar 内，左右都不出窗
+      const half = tip.offsetWidth / 2 + 2;
+      const pos = (info.pace / 100) * bar.clientWidth;
+      const left = Math.max(half, Math.min(bar.clientWidth - half, pos));
+      tip.style.left = left + 'px';
+    }
+
     function tick(ctx) {
       const d = ctx.acc && ctx.acc.data;
       const on = !!(d && ctx.acc.status === 'ok');
@@ -185,26 +210,17 @@
       $('.cd5').textContent = F.fmtCountdown((d ? d.five.nextResetTime : NaN) - Date.now());
       $('.cdw').textContent = F.fmtCountdown((d ? d.week.nextResetTime : NaN) - Date.now());
 
-      // 悬停进度条 → 显示预期解释
+      // 记录最新数据；只在气泡当前可见时刷新 DOM 与位置
       root.querySelectorAll('.pbar').forEach((bar) => {
         const tip = bar.querySelector('.ptip');
         if (!tip) return;
         const isFive = !!bar.querySelector('.g5');
         const pace = isFive ? p5 : pw;
         const over = isFive ? o5 : oW;
-        if (pace == null) { tip.classList.remove('show'); return; }
-        const pct = isFive ? d.five.percent : d.week.percent;
-        const line = over > 0
-          ? `<span class="warn">超出预期 ${over.toFixed(1)} 个百分点</span>`
-          : '节奏正常';
-        tip.innerHTML = `预期 ≈ ${Math.round(pace)}% · 实际 ${pct}% · ${line}` +
-          '<small>幽灵段 = 按时间均摊，此刻应已用的量</small>' +
-          (over > 0 ? '<small>红色段 = 实际超出预期的那部分</small>' : '');
-        // 用气泡实际宽度钳制：translateX(-50%) 居中时完整留在 bar 内，左右都不出窗
-        const half = tip.offsetWidth / 2 + 2;
-        const pos = (pace / 100) * bar.clientWidth;
-        const left = Math.max(half, Math.min(bar.clientWidth - half, pos));
-        tip.style.left = left + 'px';
+        const pct = d ? (isFive ? d.five.percent : d.week.percent) : 0;
+        tipData.set(bar, { pace, over, pct });
+        if (pace == null) tip.classList.remove('show');
+        else if (tip.classList.contains('show')) paintTip(bar);
       });
 
       // 峰谷徽标（key 来自 provider meta：glm/ds 各有各的窗口）
@@ -220,10 +236,15 @@
       }
     }
 
-    // 悬停解释的显隐绑一次
+    // 悬停解释的显隐绑一次（进入时再懒绘制气泡内容与位置）
     root.querySelectorAll('.pbar').forEach((bar) => {
       const tip = bar.querySelector('.ptip');
-      bar.addEventListener('pointerenter', () => tip.classList.add('show'));
+      bar.addEventListener('pointerenter', () => {
+        const info = tipData.get(bar);
+        if (!info || info.pace == null) return;
+        tip.classList.add('show');
+        paintTip(bar);
+      });
       bar.addEventListener('pointerleave', () => tip.classList.remove('show'));
     });
 
@@ -539,18 +560,26 @@
     { slot: 'month', short: '月', name: '月额度', fill: 'fm', ghost: 'gM', ovr: 'oM', edge: 'eM', css: 'pm', pace: 'paceM', over: 'overM' },
   ];
 
+  /** 去掉 Antigravity 描述里的固定英文前缀，直接露出模型清单（如 "Claude Opus 5.5, Claude Sonnet 5.5"） */
+  function cleanGroupDesc(desc) {
+    return String(desc || '').replace(/^models\s+within\s+this\s+group\s*:\s*/i, '').trim();
+  }
+
   /**
-   * 配额型面板（火山 / Codex 共用）：三个窗口块 + 脚注。两家的差别只有两处，由 opts 说清：
+   * 配额型面板（火山 / Codex / Gemini 共用）：三个窗口块 +（可选）额外模型组进度条区 + 脚注。
    *   note(d)      脚注里的 provider 专属提示（返回 HTML 片段数组）
    *   hideUnknown  接口没给的窗口整块藏掉（Codex：Plus 只有周窗口，摆一个永远「–」的 5h 块没意义）；
    *                一个窗口都不知道时（失效 / 加载中）照常全显示，免得面板塌成一条脚注
+   *   extraBars    把 data.extras[] 的其它模型组（如 Gemini 套餐下的 Claude & GPT）画成完整进度条区，
+   *                同时在主窗口上方补一行分组标题，悬停飞出卡片与展开面板同步受益
    */
   function makeQuotaPane(pid, opts) {
-    // 这页比 GLM / DeepSeek 高一截（多一个「月」块）。pane-solo = 跳出面板的「页签取最高」：
-    // 否则另外两家会被它顶高 82px（内容只占一半、下面全是空白）。它自己多高就多高 ——
+    // 这页比 GLM / DeepSeek 高一截（多一个「月」块或额外模型组）。pane-solo = 跳出面板的「页签取最高」：
+    // 否则另外两家会被它顶高一截（内容只占一半、下面全是空白）。它自己多高就多高 ——
     // 当前页签是它时，高度由 app.js 的 panesHeight() 单独算进来
     const root = build(`
       <div class="pane pane-quota pane-${pid}">
+        <div class="qhead" hidden><span class="qh-name"></span><span class="qh-desc"></span></div>
         ${QUOTA_WINS.map((w) => `
         <div class="blk blk-q" data-win="${w.slot}">
           <div class="row">
@@ -562,11 +591,143 @@
           </div>
           <div class="pbar"><span class="ghost ${w.ghost}"></span><i class="${w.fill}"></i><span class="ovr ${w.ovr}"></span><span class="edge ${w.edge}"></span><div class="ptip"></div></div>
         </div>`).join('')}
+        <div class="blk blk-extras" hidden></div>
         <div class="blk blk-note"><span class="notetxt"></span><span class="chip prov-chip"><i class="pdot"></i><span class="ctxt">—</span></span></div>
       </div>`);
     root.classList.add('pane-solo');
     const $ = (s) => root.querySelector(s);
     const blkOf = (slot) => root.querySelector(`[data-win="${slot}"]`);
+    const qheadEl = $('.qhead');
+    const extrasEl = $('.blk-extras');
+    let extraSig = '';
+
+    const tipData = new WeakMap();
+
+    /** 懒绘制进度条悬停气泡：仅在可见时写 DOM 与读布局尺寸 */
+    function paintTip(bar) {
+      const tip = bar.querySelector('.ptip');
+      const info = tipData.get(bar);
+      if (!tip) return;
+      if (!info || info.pace == null) { tip.classList.remove('show'); return; }
+      const line = info.over > 0
+        ? `<span class="warn">超出预期 ${info.over.toFixed(1)} 个百分点</span>`
+        : '节奏正常';
+      const html = `预期 ≈ ${Math.round(info.pace)}% · 实际 ${info.pct}% · ${line}` +
+        '<small>幽灵段 = 按时间均摊，此刻应已用的量</small>' +
+        (info.over > 0 ? '<small>红色段 = 实际超出预期的那部分</small>' : '');
+      if (tip._lastHtml !== html) {
+        tip._lastHtml = html;
+        tip.innerHTML = html;
+      }
+      const half = tip.offsetWidth / 2 + 2;
+      const pos = (info.pace / 100) * bar.clientWidth;
+      tip.style.left = Math.max(half, Math.min(bar.clientWidth - half, pos)) + 'px';
+    }
+
+    function bindBarTip(bar) {
+      const tip = bar.querySelector('.ptip');
+      if (!tip) return;
+      bar.addEventListener('pointerenter', () => {
+        const info = tipData.get(bar);
+        if (!info || info.pace == null) return;
+        tip.classList.add('show');
+        paintTip(bar);
+      });
+      bar.addEventListener('pointerleave', () => tip.classList.remove('show'));
+    }
+
+    /** 取可展示的额外模型组（至少含一个已知窗口） */
+    function validExtras(d, alive) {
+      if (!opts.extraBars || !alive || !Array.isArray(d && d.extras)) return [];
+      return d.extras.filter((x) => x && QUOTA_WINS.some((w) => x[w.slot] && x[w.slot].known));
+    }
+
+    function extraRowLabel(slot) {
+      return slot === 'five' ? '5小时' : slot === 'week' ? '周额度' : '月额度';
+    }
+
+    function updateExtras(d, alive, ctx) {
+      const list = validExtras(d, alive);
+      const show = list.length > 0;
+      qheadEl.hidden = !show;
+      extrasEl.hidden = !show;
+      if (!show) {
+        if (extraSig) { extraSig = ''; extrasEl.innerHTML = ''; }
+        return;
+      }
+      // 主分组标题：有额外模型组时标出上方主区归属，视觉上一眼区分「Gemini vs Claude/GPT」
+      const mainLabel = d.group === '3p' ? 'Claude/GPT' : 'Gemini';
+      const mainDesc = cleanGroupDesc(d.groupDescription);
+      const qhName = qheadEl.querySelector('.qh-name');
+      const qhDesc = qheadEl.querySelector('.qh-desc');
+      qhName.textContent = mainLabel;
+      qhName.title = d.groupName || mainLabel;
+      qhDesc.textContent = mainDesc;
+      qhDesc.title = mainDesc;
+      qhDesc.hidden = !mainDesc;
+
+      const sig = list.map((x) => {
+        const wins = QUOTA_WINS.filter((w) => x[w.slot] && x[w.slot].known).map((w) => w.slot).join(',');
+        return `${x.shortName || x.name || ''}:${wins}`;
+      }).join('|');
+      if (sig !== extraSig) {
+        extraSig = sig;
+        extrasEl.innerHTML = list.map((x, idx) => {
+          const wins = QUOTA_WINS.filter((w) => x[w.slot] && x[w.slot].known);
+          const desc = cleanGroupDesc(x.description);
+          return `
+            <div class="ex-grp" data-ex-idx="${idx}">
+              <div class="ex-head">
+                <span class="ex-name" title="${esc(x.name || '')}">${esc(x.shortName || x.name || '')}</span>
+                <span class="ex-warn" hidden>⚠ 已达上限</span>
+                <span class="ex-desc"${desc ? ` title="${esc(desc)}"` : ' hidden'}>${esc(desc)}</span>
+              </div>
+              <div class="ex-rows">
+                ${wins.map((w) => `
+                <div class="ex-row" data-ex-win="${w.slot}">
+                  <div class="ex-meta">
+                    <span class="ex-lab">${extraRowLabel(w.slot)}</span>
+                    <span class="ex-cd"></span>
+                    <span class="ex-overchip" title="实际用量已超出时间预期">▲</span>
+                    <span class="ex-rt"></span>
+                    <span class="ex-pct"><b>–</b><i>%</i></span>
+                  </div>
+                  <div class="pbar ex-bar"><span class="ghost"></span><i class="ex-fill"></i><span class="ovr"></span><span class="edge"></span><div class="ptip"></div></div>
+                </div>`).join('')}
+              </div>
+            </div>`;
+        }).join('');
+        extrasEl.querySelectorAll('.ex-bar').forEach(bindBarTip);
+      }
+
+      const warnAt = ctx.config && ctx.config.warnThreshold;
+      list.forEach((x, idx) => {
+        const grp = extrasEl.querySelector(`.ex-grp[data-ex-idx="${idx}"]`);
+        if (!grp) return;
+        const warnEl = grp.querySelector('.ex-warn');
+        if (warnEl) warnEl.hidden = !x.reached;
+        const desc = cleanGroupDesc(x.description);
+        const descEl = grp.querySelector('.ex-desc');
+        if (descEl) {
+          descEl.textContent = desc;
+          descEl.title = desc;
+          descEl.hidden = !desc;
+        }
+        for (const w of QUOTA_WINS) {
+          const win = x[w.slot];
+          if (!win || !win.known) continue;
+          const row = grp.querySelector(`.ex-row[data-ex-win="${w.slot}"]`);
+          if (!row) continue;
+          const pct = Number(win.percent) || 0;
+          row.style.setProperty('--p', pct);
+          row.dataset.tier = (x.reached || pct >= 100) ? 'high' : F.tierOf(pct, warnAt);
+          row.querySelector('.ex-pct b').textContent = pct;
+          const rtEl = row.querySelector('.ex-rt');
+          rtEl.textContent = win.nextResetTime ? F.fmtResetTime(win.nextResetTime) : '';
+          rtEl.hidden = !win.nextResetTime;
+        }
+      });
+    }
 
     function update(ctx) {
       const d = ctx.acc && ctx.acc.data;
@@ -588,6 +749,8 @@
           ? `次<br><b>${F.fmtPoints(win.used)}</b> / ${F.fmtPoints(win.total)}<br>` : '';
       }
       if (ctx.acc && ctx.acc.tier) root.dataset.tier = ctx.acc.tier;
+
+      updateExtras(d, alive, ctx);
 
       const parts = d ? opts.note(d, ctx) : [];
       $('.notetxt').innerHTML = '<span class="overtxt">▲ = 实际已超出预期</span>' + parts.join('');
@@ -611,29 +774,57 @@
         // 「即将重置」，看着像马上回满，其实是未知——所以先挡成 NaN，走 '--'。
         const at = win && win.nextResetTime;
         blk.querySelector('.cd').textContent = F.fmtCountdown(at ? at - Date.now() : NaN);
-      }
-      root.dataset.pace = anyOver ? 'over' : 'ok';
-      $('.notetxt').classList.toggle('hasover', anyOver);
 
-      // 悬停进度条 → 解释幽灵段（与 GLM 同一套文案）
-      for (const w of QUOTA_WINS) {
-        const blk = blkOf(w.slot);
+        // 缓存气泡数据；只在悬停可见时才更新 DOM 与定位
         const bar = blk.querySelector('.pbar');
         const tip = blk.querySelector('.ptip');
-        const win = alive ? d[w.slot] : null;
-        const pace = pacePercent(win);
-        if (pace == null || !tip) { if (tip) tip.classList.remove('show'); continue; }
-        const over = overOf(win, pace, ctx.config);
-        const line = over > 0
-          ? `<span class="warn">超出预期 ${over.toFixed(1)} 个百分点</span>`
-          : '节奏正常';
-        tip.innerHTML = `预期 ≈ ${Math.round(pace)}% · 实际 ${win.percent}% · ${line}` +
-          '<small>幽灵段 = 按时间均摊，此刻应已用的量</small>' +
-          (over > 0 ? '<small>红色段 = 实际超出预期的那部分</small>' : '');
-        const half = tip.offsetWidth / 2 + 2;
-        const pos = (pace / 100) * bar.clientWidth;
-        tip.style.left = Math.max(half, Math.min(bar.clientWidth - half, pos)) + 'px';
+        if (bar && tip) {
+          tipData.set(bar, { pace, over, pct: win ? win.percent : 0 });
+          if (pace == null) tip.classList.remove('show');
+          else if (tip.classList.contains('show')) paintTip(bar);
+        }
       }
+
+      // 额外模型组进度条的倒计时、预期配速与气泡（每秒随主区同步走）
+      const extras = validExtras(d, alive);
+      if (extras.length && !extrasEl.hidden) {
+        extras.forEach((x, idx) => {
+          const grp = extrasEl.querySelector(`.ex-grp[data-ex-idx="${idx}"]`);
+          if (!grp) return;
+          for (const w of QUOTA_WINS) {
+            const win = x[w.slot];
+            if (!win || !win.known) continue;
+            const row = grp.querySelector(`.ex-row[data-ex-win="${w.slot}"]`);
+            if (!row) continue;
+            const pace = pacePercent(win);
+            const over = overOf(win, pace, ctx.config);
+            row.style.setProperty('--pace', pace == null ? 0 : pace.toFixed(2));
+            row.style.setProperty('--over', over.toFixed(2));
+            row.dataset.pace = over > 0 ? 'over' : 'ok';
+            row.classList.toggle('over', over > 0);
+            if (over > 0) anyOver = true;
+            const cdEl = row.querySelector('.ex-cd');
+            if (win.nextResetTime) {
+              cdEl.textContent = `· ${F.fmtCountdown(win.nextResetTime - Date.now())}后重置`;
+            } else {
+              cdEl.textContent = win.percent === 0 ? '· 未计窗' : '';
+            }
+            const bar = row.querySelector('.ex-bar');
+            const tip = bar && bar.querySelector('.ptip');
+            if (bar) {
+              bar.classList.toggle('no-pace', pace == null);
+              tipData.set(bar, { pace, over, pct: win.percent });
+              if (tip) {
+                if (pace == null) tip.classList.remove('show');
+                else if (tip.classList.contains('show')) paintTip(bar);
+              }
+            }
+          }
+        });
+      }
+
+      root.dataset.pace = anyOver ? 'over' : 'ok';
+      $('.notetxt').classList.toggle('hasover', anyOver);
 
       // 峰谷徽标：火山套餐按次数计费、不分峰谷，所以恒为「—」（与 GLM 同一段逻辑，peak 为 null）
       const chip = $('.prov-chip');
@@ -647,11 +838,7 @@
       }
     }
 
-    root.querySelectorAll('.pbar').forEach((bar) => {
-      const tip = bar.querySelector('.ptip');
-      bar.addEventListener('pointerenter', () => tip.classList.add('show'));
-      bar.addEventListener('pointerleave', () => tip.classList.remove('show'));
-    });
+    root.querySelectorAll('.blk-q .pbar').forEach(bindBarTip);
 
     return { el: root, update, tick };
   }
@@ -748,18 +935,10 @@
     return parts;
   }
 
-  /** Gemini（Antigravity）脚注：撞上限额 / 当前模型组（非默认时）/ 另一模型组摘要 */
+  /** Gemini（Antigravity）脚注：额外模型组已由 .blk-extras 进度条区完整展示，脚注只留达上限提示 */
   function geminiNote(d) {
     const parts = [];
     if (d.reached) parts.push('<span class="hint">⚠ 已达上限</span>');
-    if (d.group === '3p') parts.push('<span>Claude &amp; GPT</span>');
-    for (const x of d.extras || []) {
-      const segs = QUOTA_WINS.filter((w) => x[w.slot] && x[w.slot].known).map((w) => `${w.short} ${x[w.slot].percent}%`);
-      if (segs.length) {
-        const tip = x.description ? `${x.name}：${x.description}` : `${x.name}（另一模型组配额）`;
-        parts.push(`<span title="${esc(tip)}">${esc(x.shortName || x.name)}：${esc(segs.join(' · '))}</span>`);
-      }
-    }
     return parts;
   }
 
@@ -768,6 +947,6 @@
     deepseek: { pane: makeDsPane, capsule: makeDsCapsule },
     volc: { pane: () => makeQuotaPane('volc', { note: volcNote }), capsule: () => makeQuotaCapsule('volc', false) },
     codex: { pane: () => makeQuotaPane('codex', { note: codexNote, hideUnknown: true }), capsule: () => makeQuotaCapsule('codex', true) },
-    gemini: { pane: () => makeQuotaPane('gemini', { note: geminiNote, hideUnknown: true }), capsule: () => makeQuotaCapsule('gemini', true) },
+    gemini: { pane: () => makeQuotaPane('gemini', { note: geminiNote, hideUnknown: true, extraBars: true }), capsule: () => makeQuotaCapsule('gemini', true) },
   };
 })();

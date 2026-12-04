@@ -79,9 +79,6 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 body.view-capsule  #capsule,
 body.view-panel    #panel,
 body.view-settings #settings { display: flex; }
-body.view-capsule  #capsule,
-body.view-panel    #panel,
-body.view-settings #settings { display: flex; }
 
 /* 玻璃底：v0.4.2 提高不透明度（背后有文字也可读）+ 噪点颗粒与双层内高光模拟磨砂质感 */
 .glass {
@@ -371,7 +368,11 @@ body.view-flyout #flyout { display: flex; }
 #panel .pbar i::after, #flyout .pbar i::after{
   content: ""; position: absolute; inset: 0;
   background: linear-gradient(105deg, transparent 30%, rgba(255, 255, 255, .35) 50%, transparent 70%);
-  transform: translateX(-100%); animation: sheen 6s ease-in-out infinite;
+  transform: translateX(-100%);
+}
+/* 仅当前可见页签（.pane.on）才运行扫光合成动画，隐藏页签不空耗 GPU 合成帧 */
+#panel .pane.on .pbar i::after, #flyout .pane.on .pbar i::after{
+  animation: sheen 6s ease-in-out infinite;
 }
 /* 45% 的时间扫完（≈2.7s），其余 ≈3.3s 静置；整体 6s 一轮 */
 @keyframes sheen { 45%, 100% { transform: translateX(100%); } }
@@ -456,6 +457,114 @@ body.theme-light #panel .blk-note .overtxt, body.theme-light #flyout .blk-note .
 #panel .pane-quota .blk-note .hint, #flyout .pane-quota .blk-note .hint{ color: #fdba74; cursor: help; }
 body.theme-light #panel .pane-quota .blk-note .hint, body.theme-light #flyout .pane-quota .blk-note .hint{ color: #b45309; }
 #panel .pane-quota .pts .rt, #flyout .pane-quota .pts .rt{ font-size: 10px; }
+
+/* ============ 配额型多模型组（Gemini / Claude & GPT 等） ============
+   悬停圆圈（#flyout）与展开面板（#panel）共用同一套布局：
+   上方主模型组标一行轻量分组头（.qhead），下方 .blk-extras 以紧凑进度条展示其余模型组的
+   5h / 周额度、重置倒计时、重置时刻、模型清单与预期配速，档位色与超预期态各自独立。 */
+#panel .qhead, #flyout .qhead{
+  display: flex; align-items: baseline; gap: 6px;
+  padding: 10px 0 0; margin-bottom: -4px;
+  font-size: 11px; line-height: 1.3;
+}
+#panel .qhead[hidden], #flyout .qhead[hidden],
+#panel .blk-extras[hidden], #flyout .blk-extras[hidden],
+#panel .qh-desc[hidden], #flyout .qh-desc[hidden],
+#panel .ex-warn[hidden], #flyout .ex-warn[hidden],
+#panel .ex-desc[hidden], #flyout .ex-desc[hidden],
+#panel .ex-rt[hidden], #flyout .ex-rt[hidden]{ display: none; }
+#panel .qh-name, #flyout .qh-name{
+  font-weight: 600; color: var(--ink2); flex: none; letter-spacing: .2px;
+}
+#panel .qh-desc, #flyout .qh-desc{
+  font-size: 10px; color: var(--ink3);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+#panel .blk-extras, #flyout .blk-extras{
+  display: flex; flex-direction: column; gap: 10px;
+  margin-top: 10px; padding: 10px 0 6px;
+  border-top: 1px solid var(--hairline);
+}
+#panel .ex-grp, #flyout .ex-grp{ display: flex; flex-direction: column; gap: 7px; }
+#panel .ex-head, #flyout .ex-head{
+  display: flex; align-items: baseline; gap: 6px; line-height: 1.3;
+}
+#panel .ex-name, #flyout .ex-name{
+  font-size: 11.5px; font-weight: 600; color: var(--ink2); flex: none;
+}
+#panel .ex-warn, #flyout .ex-warn{
+  font-size: 10px; color: #fdba74; flex: none;
+}
+body.theme-light #panel .ex-warn, body.theme-light #flyout .ex-warn{ color: #b45309; }
+#panel .ex-desc, #flyout .ex-desc{
+  font-size: 10px; color: var(--ink3);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#panel .ex-rows, #flyout .ex-rows{ display: flex; flex-direction: column; gap: 8px; }
+#panel .ex-row, #flyout .ex-row{ display: flex; flex-direction: column; gap: 4px; }
+#panel .ex-meta, #flyout .ex-meta{
+  display: flex; align-items: baseline; gap: 4px;
+  font-size: 10.5px; line-height: 1.25; color: var(--ink3);
+}
+#panel .ex-lab, #flyout .ex-lab{ color: var(--ink2); font-weight: 500; flex: none; }
+#panel .ex-cd, #flyout .ex-cd{
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#panel .ex-overchip, #flyout .ex-overchip{
+  display: none; font-size: 9.5px; color: #fdba74; flex: none;
+}
+#panel .ex-row.over .ex-overchip, #flyout .ex-row.over .ex-overchip{ display: inline; }
+body.theme-light #panel .ex-overchip, body.theme-light #flyout .ex-overchip{ color: #b45309; }
+#panel .ex-rt, #flyout .ex-rt{
+  margin-left: auto; font-size: 10px; color: var(--ink3); flex: none; white-space: nowrap;
+}
+#panel .ex-pct, #flyout .ex-pct{
+  display: inline-flex; align-items: baseline; flex: none; margin-left: 5px;
+}
+#panel .ex-rt[hidden] + .ex-pct, #flyout .ex-rt[hidden] + .ex-pct{ margin-left: auto; }
+#panel .ex-pct b, #flyout .ex-pct b{
+  font-size: 13px; font-weight: 700; line-height: 1;
+  background: linear-gradient(120deg, var(--g1), var(--g2));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+#panel .ex-pct i, #flyout .ex-pct i{ font-size: 10px; font-style: normal; color: var(--ink3); margin-left: 1px; }
+
+/* 额外模型组每行各自独立的档位色与超预期色，不受主模型组影响 */
+#panel .ex-row[data-tier="low"],  #flyout .ex-row[data-tier="low"]{ --g1: #22d3ee; --g2: #8b5cf6; }
+#panel .ex-row[data-tier="mid"],  #flyout .ex-row[data-tier="mid"]{ --g1: #fbbf24; --g2: #f97316; }
+#panel .ex-row[data-tier="high"], #flyout .ex-row[data-tier="high"]{ --g1: #f87171; --g2: #ef4444; }
+#panel .ex-row[data-tier="low"][data-pace="over"], #flyout .ex-row[data-tier="low"][data-pace="over"]{ --g1: #fbbf24; --g2: #f97316; }
+body.theme-light #panel .ex-row[data-tier="low"],  body.theme-light #flyout .ex-row[data-tier="low"]{ --g1: #4f7dff; --g2: #8b5cf6; }
+body.theme-light #panel .ex-row[data-tier="mid"],  body.theme-light #flyout .ex-row[data-tier="mid"]{ --g1: #e8a13a; --g2: #f97316; }
+body.theme-light #panel .ex-row[data-tier="high"], body.theme-light #flyout .ex-row[data-tier="high"]{ --g1: #e05252; --g2: #ef4444; }
+body.theme-light #panel .ex-row[data-tier="low"][data-pace="over"], body.theme-light #flyout .ex-row[data-tier="low"][data-pace="over"]{ --g1: #e8a13a; --g2: #f97316; }
+
+#panel .pbar.ex-bar, #flyout .pbar.ex-bar{ height: 6px; }
+#panel .ex-bar .ex-fill, #flyout .ex-bar .ex-fill{ width: calc(var(--p, 0) * 1%); box-shadow: 0 0 10px color-mix(in srgb, var(--g1) 50%, transparent); }
+#panel .ex-bar .ex-fill::after, #flyout .ex-bar .ex-fill::after{ content: none; animation: none; }
+#panel .ex-bar .ghost, #flyout .ex-bar .ghost{ width: calc(var(--pace, 0) * 1%); }
+#panel .pane .ex-row .ex-bar .edge, #flyout .pane .ex-row .ex-bar .edge{
+  left: calc(var(--pace, 0) * 1%); top: -2px; bottom: -2px;
+  background: #fff; box-shadow: 0 0 4px rgba(255, 255, 255, .9), 0 0 0 1px rgba(8, 10, 16, .5);
+}
+body.theme-light #panel .pane .ex-row .ex-bar .edge, body.theme-light #flyout .pane .ex-row .ex-bar .edge{
+  background: #262b38; box-shadow: 0 0 4px rgba(255, 255, 255, .9), 0 0 0 1px rgba(255, 255, 255, .75);
+}
+#panel .pane .ex-row[data-pace="over"] .ex-bar .edge, #flyout .pane .ex-row[data-pace="over"] .ex-bar .edge{
+  background: #fbbf24; box-shadow: 0 0 5px rgba(251, 191, 36, .95), 0 0 0 1px rgba(8, 10, 16, .5);
+}
+body.theme-light #panel .pane .ex-row[data-pace="over"] .ex-bar .edge, body.theme-light #flyout .pane .ex-row[data-pace="over"] .ex-bar .edge{
+  background: #d97706; box-shadow: 0 0 5px rgba(255, 255, 255, .95), 0 0 0 1px rgba(255, 255, 255, .8);
+}
+#panel .pane .ex-row .ex-bar .ovr, #flyout .pane .ex-row .ex-bar .ovr{
+  left: calc(var(--pace, 0) * 1%); width: calc(var(--over, 0) * 1%); opacity: 0;
+}
+#panel .pane .ex-row[data-pace="over"] .ex-bar .ovr, #flyout .pane .ex-row[data-pace="over"] .ex-bar .ovr{ opacity: 1; }
+/* 未计窗（nextResetTime 为空）时隐藏幽灵段与亮线，避免 0% 处立一条白线 */
+#panel .ex-bar.no-pace .ghost, #flyout .ex-bar.no-pace .ghost,
+#panel .ex-bar.no-pace .edge, #flyout .ex-bar.no-pace .edge{ display: none; }
+body.theme-light #panel .blk-extras, body.theme-light #flyout .blk-extras{ border-top-color: rgba(23, 28, 45, .14); }
 
 /* 胶囊 mini bar 版本：更细的斜纹与亮线 */
 #capsule .bar { position: relative; overflow: visible; }

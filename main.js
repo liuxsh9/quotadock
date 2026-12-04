@@ -177,9 +177,31 @@ function loadConfig() {
     if (wasFlat) migrated = true;   // 迁移结果尽快写回磁盘
   } catch { /* 首次运行 */ }
 }
+let configDirty = false;
+let configSaveTimer = 0;
+let configWriteChain = Promise.resolve();
+
 function saveConfig() {
+  if (configSaveTimer) { clearTimeout(configSaveTimer); configSaveTimer = 0; }
+  configDirty = false;
   try { fs.writeFileSync(CONFIG_PATH(), JSON.stringify(config, null, 2)); }
   catch (e) { log('保存配置失败:', e); }
+}
+
+/** 后台快照更新走合并异步写盘，避免每轮刷新对每个账户连续阻塞主线程；退出时 before-quit 会同步兜底 */
+function saveConfigAsync() {
+  configDirty = true;
+  if (configSaveTimer) return;
+  configSaveTimer = setTimeout(() => {
+    configSaveTimer = 0;
+    if (!configDirty) return;
+    configDirty = false;
+    const payload = JSON.stringify(config, null, 2);
+    const file = CONFIG_PATH();
+    configWriteChain = configWriteChain
+      .then(() => fs.promises.writeFile(file, payload))
+      .catch((e) => log('异步保存配置失败:', e));
+  }, 150);
 }
 
 /* ---------------- 运行态 ---------------- */
@@ -188,11 +210,12 @@ let tray = null;
 let timer = null;
 let fetching = false;
 let lastManualAt = 0;
+let lastRefreshAt = 0;
 let menuOpen = false;
 let rendererReady = false;
 let hasAcrylic = false;
 let resolvedTheme = 'dark';   // 实际生效主题（auto 时由截屏采样决定）
-let dragCtx = null;           // 拖拽上下文：{ ctx, pending, timer, idle, lastX, lastY } —— 见 bindIpc
+let dragCtx = null;           // 拖拽上下文：{ ctx, pending, timer, watchdog, idle, lastX, lastY } —— 见 bindIpc
 let dragDiag = false;         // 下次采样时打一条坐标系诊断日志（排障用，一次即止）
 let dragging = false;         // 拖拽进行中：看门狗静默、主题巡逻暂停
 let themeDebounce = 0;
@@ -200,7 +223,8 @@ let sampling = false;         // 截屏采样进行中：不叠加（getSources 
 let captures = 0;             // 本次运行累计截屏次数（内存日志里拿来对照增长）
 let dsTimer = null;           // 余额类高频轮询的定时器
 let dsPolling = false;        // 轮询进行中（避免与主周期叠加）
-let flyout = null;            // 第二个透明窗口：贴边悬停圆圈时的详情卡片（?flyout=1）
+let flyout = null;            // 第二个透明窗口：贴边悬停圆圈时的详情卡片（?flyout=1），按需懒创建、闲置回收
+let flyoutReady = false;      // 飞出窗渲染层已发 renderer:ready
 let flyoutTarget = null;      // { pid, accId, side } 卡片该展示的账户；null = 无目标（收起）
 let flyoutSize = null;        // 卡片实测尺寸（渲染层上报，含阴影走廊 → 即窗口尺寸）
 let flyoutSizeKey = '';       // 这份尺寸是给哪个账户量的（账户换了就得等新的一份再出场）
@@ -208,6 +232,14 @@ let flyoutCy = 0;             // 悬停圆圈的圆心（相对 dock 窗口顶�
 let flyoutHitDock = false;    // 鼠标还在某个圆圈上（dock:hover 非 null）
 let flyoutHitCard = false;    // 鼠标在飞出卡片上（flyout:hover）
 let flyoutHideTimer = 0;      // 待定的隐藏（圆圈与卡片都离开 250ms 后收起）
+let flyoutIdleTimer = 0;      // 飞出窗隐藏后的闲置回收定时器（避免长期闲置白占 ~43MB 渲染进程）
+const FLYOUT_IDLE_MS = Math.max(0, Number(process.env.QD_FLYOUT_IDLE_MS) || 5 * 60000);
+
+/** 用户是否在电脑前活跃（锁屏或超过 idleSec 秒无操作 → false，跳过截屏/置顶/放宽轮询） */
+function isUserActive(idleSec = 120) {
+  try { return powerMonitor.getSystemIdleState(idleSec) === 'active'; }
+  catch { return true; }
+}
 
 /** 按账户的运行态：状态机、最近数据、provider 草稿（mem）、解析重试节流 */
 const rt = new Map();
@@ -246,12 +278,32 @@ function loadDsHistory() {
   } catch { /* 首次运行 / 文件损坏：从空历史开始 */ }
 }
 
+let dsHistoryDirty = false;
+let dsHistoryWriteChain = Promise.resolve();
+
+function buildDsHistoryJson() {
+  const out = {};
+  for (const [id, arr] of dsSamples) if (arr.length) out[id] = arr;
+  return JSON.stringify(out);
+}
+
 function saveDsHistory() {
-  try {
-    const out = {};
-    for (const [id, arr] of dsSamples) if (arr.length) out[id] = arr;
-    fs.writeFileSync(DS_HISTORY_PATH(), JSON.stringify(out));
-  } catch (e) { log('保存 DS 差值历史失败:', e); }
+  dsHistoryDirty = false;
+  try { fs.writeFileSync(DS_HISTORY_PATH(), buildDsHistoryJson()); }
+  catch (e) { log('保存 DS 差值历史失败:', e); }
+}
+
+/** 余额采样变化后的异步写盘（串行化防竞态，退出时 before-quit 同步兜底） */
+function saveDsHistoryAsync() {
+  dsHistoryDirty = true;
+  const payload = buildDsHistoryJson();
+  const file = DS_HISTORY_PATH();
+  dsHistoryWriteChain = dsHistoryWriteChain
+    .then(() => {
+      dsHistoryDirty = false;
+      return fs.promises.writeFile(file, payload);
+    })
+    .catch((e) => log('异步保存 DS 差值历史失败:', e));
 }
 
 // 视觉卡片尺寸；窗口 = 卡片 + 2*PAD（阴影在窗口内衰减完，避免圆角外被切出直角残影）
@@ -501,9 +553,9 @@ function setView(view) {
  *  注意 applyView(config.view)：贴边时视图就是 'dock'，落点每次重算 → 拔屏 / 换分辨率后
  *  窗口会自然贴到「那块屏不在了之后」离它最近的一块屏的同侧边，不会停在看不见的地方。 */
 function revalidateWindow() {
-  if (!win || win.isDestroyed()) return;
+  if (!win || win.isDestroyed() || dragging) return;
   applyView(config.view);
-  applyTheme();
+  if (config.theme === 'auto') applyTheme();
   log('自检 →', winState(), '· 显示器:', dumpDisplays());
 }
 
@@ -540,6 +592,7 @@ function undock() {
  * 的工作区。出场用 showInactive（不抢焦点）；只有 view=dock、没在拖拽、菜单没开时才显示。 */
 
 function createFlyout() {
+  flyoutReady = false;
   flyout = new BrowserWindow({
     // 首帧兜底尺寸：渲染层量完实测尺寸才算数（show:false，量完才出场）
     width: SIZES.panel.w + PAD * 2, height: 300,
@@ -560,7 +613,41 @@ function createFlyout() {
   flyout.setAlwaysOnTop(config.alwaysOnTop, 'screen-saver');   // 置顶级别与主窗一致
   flyout.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query: { flyout: '1' } });
   flyout.webContents.on('render-gone', (_e, details) => log('FATAL flyout render-gone:', details && details.reason));
-  flyout.on('closed', () => { flyout = null; });
+  flyout.on('closed', () => {
+    flyout = null;
+    flyoutReady = false;
+    cancelFlyoutIdle();
+  });
+  log('flyout created');
+  // 推一份初始状态：真实 Electron 里渲染层就绪后会再 getState()，测试桩下可立即拿到状态
+  try { flyout.webContents.send('state', buildState()); } catch { /* 销毁竞态 */ }
+}
+
+/** 按需懒创建飞出窗：不在贴边/不悬停时不白占第二个 Chromium 渲染进程（~43MB 私有 + GPU 表面） */
+function ensureFlyout() {
+  if (flyout && !flyout.isDestroyed()) return flyout;
+  createFlyout();
+  return flyout;
+}
+
+function cancelFlyoutIdle() {
+  if (flyoutIdleTimer) { clearTimeout(flyoutIdleTimer); flyoutIdleTimer = 0; }
+}
+
+/** 隐藏满 FLYOUT_IDLE_MS 后销毁飞出窗释放内存；下次悬停按需重建 */
+function scheduleFlyoutIdle() {
+  cancelFlyoutIdle();
+  if (!FLYOUT_IDLE_MS || !flyout || flyout.isDestroyed()) return;
+  flyoutIdleTimer = setTimeout(() => {
+    flyoutIdleTimer = 0;
+    if (!flyout || flyout.isDestroyed() || flyout.isVisible() || flyoutTarget || flyoutHitDock || flyoutHitCard) return;
+    flyoutSize = null;
+    flyoutSizeKey = '';
+    flyoutReady = false;
+    try { flyout.destroy(); } catch { /* 销毁竞态 */ }
+    flyout = null;
+    log('flyout idle destroyed');
+  }, FLYOUT_IDLE_MS);
 }
 
 /** 卡片内容取决于哪个账户：账户换了才要重推目标 / 重等尺寸（贴边侧换了不影响内容） */
@@ -603,7 +690,7 @@ function cancelFlyoutHide() {
   if (flyoutHideTimer) { clearTimeout(flyoutHideTimer); flyoutHideTimer = 0; }
 }
 
-/** 收起：目标清空并推给飞出窗（卡片清掉内容，下次出场必定是新目标的），窗口隐藏 */
+/** 收起：目标清空并推给飞出窗（卡片清掉内容，下次出场必定是新目标的），窗口隐藏并排程闲置回收 */
 function hideFlyout() {
   cancelFlyoutHide();
   flyoutHitDock = false;
@@ -611,6 +698,7 @@ function hideFlyout() {
   flyoutTarget = null;
   sendFlyoutTarget();
   if (flyout && !flyout.isDestroyed() && flyout.isVisible()) flyout.hide();
+  if (flyout && !flyout.isDestroyed()) scheduleFlyoutIdle();
 }
 
 /** 圆圈与卡片都离开了才开始计时；任一侧回来就取消（250ms 是给指针跨越那道间隙的时间） */
@@ -635,8 +723,10 @@ function onDockHover(h) {
   }
   flyoutHitDock = true;
   cancelFlyoutHide();
+  cancelFlyoutIdle();
   // 非 dock 视图 / 拖拽中 / 菜单开着：不显示（离开 dock 时飞窗已经被下面几处立即收掉了）
   if (config.view !== 'dock' || !config.dock || dragging || menuOpen) return;
+  ensureFlyout();
   flyoutCy = cy;
   const next = { pid: acc.provider, accId: acc.id, side: config.dock.side };
   const changed = flyoutKey(next) !== flyoutKey(flyoutTarget);
@@ -677,7 +767,7 @@ function avgLum(img) {
 async function sampleAround() {
   const b = win.getBounds();
   const d = screen.getDisplayMatching(b);
-  const tw = 240;
+  const tw = 160;   // 环带最终缩到 12×4 算亮度；160 宽较 240 少 2.25× 像素缓冲且 4K 屏环带仍 ≥2px
   const th = Math.max(1, Math.round((tw * d.bounds.height) / d.bounds.width));
   captures++;
   const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: tw, height: th } });
@@ -910,7 +1000,7 @@ function makeCtx(acc, prevKind) {
     store: {
       get samples() { return dsSamples.get(acc.id) || []; },
       setSamples(next) { dsSamples.set(acc.id, next || []); },
-      save: saveDsHistory,
+      save: saveDsHistoryAsync,
     },
     now: Date.now(),
   };
@@ -934,21 +1024,24 @@ async function refresh(manual = false) {
   for (const a of list) { const r = rtOf(a); r.status = 'loading'; r.msg = ''; }
   broadcast();
 
-  await Promise.all(list.map((a) => refreshAccount(a)));
+  const results = await Promise.all(list.map((a) => refreshAccount(a, { deferSave: true })));
+  if (results.some((x) => x && x.saved)) saveConfigAsync();
 
   fetching = false;
+  lastRefreshAt = Date.now();
   broadcast();
   schedule();
-  applyTheme(); // 顺带每轮刷新重新采样背景明暗
+  // 自动主题且用户活跃才顺带重采样（深夜/锁屏/闲置不空转截屏，非 auto 也不重复 broadcast）
+  if (config.theme === 'auto' && !dragging && isUserActive()) applyTheme();
   log('refresh 结果 ·', list.map((a) => {
     const r = rtOf(a);
     return `${a.name}(${a.provider})=${r.status}${r.msg ? ' ' + r.msg : ''}`;
   }).join(' · '));
 }
 
-async function refreshAccount(acc) {
+async function refreshAccount(acc, opts) {
   const prov = providers.byId(acc.provider);
-  if (!prov || typeof prov.fetch !== 'function') return;
+  if (!prov || typeof prov.fetch !== 'function') return { saved: false };
   const r = rtOf(acc);
   const ctx = makeCtx(acc, 'loading');
   let res;
@@ -964,14 +1057,14 @@ async function refreshAccount(acc) {
     r.status = 'ok'; r.msg = '';
     r.backoffUntil = 0;
     config.snapshot[acc.id] = res.data;   // 重启秒显
-    saveConfig();                          // 同时持久化 alertState 的去重推进
-    return;
+    if (!(opts && opts.deferSave)) saveConfigAsync();   // 批量 refresh 由外层合并落盘一次
+    return { saved: true };
   }
   if (res.kind === 'ratelimit') {
     r.status = 'ratelimit'; r.msg = res.msg;
     const base = config.intervalMin > 0 ? config.intervalMin : 10;
     r.backoffUntil = Date.now() + base * 2 * 60000;
-    return;
+    return { saved: false };
   }
   r.status = res.kind === 'empty' ? 'empty' : res.kind;   // expired|error|parse|empty
   r.msg = res.msg || '';
@@ -984,6 +1077,7 @@ async function refreshAccount(acc) {
       if (a && a.enabled !== false && !fetching) refreshAccount(a).then(broadcast);
     }, 15000);
   }
+  return { saved: false };
 }
 
 /**
@@ -996,11 +1090,13 @@ function scheduleDs() {
   const min = Number(config.dsPollMin);
   const targets = pollTargets();
   if (!(min > 0) || !targets.length) return;
+  // 闲置/锁屏超过 5 分钟时放宽余额采样间隔，降低深夜无效请求与写盘
+  const effMin = isUserActive(300) ? min : Math.max(min, 5);
   const jitter = (Math.random() * 20 - 10) * 1000; // ±10s
   dsTimer = setTimeout(async () => {
     await pollTick();
     scheduleDs();
-  }, min * 60000 + jitter);
+  }, effMin * 60000 + jitter);
 }
 
 function pollTargets() {
@@ -1039,10 +1135,15 @@ async function pollAccount(acc, delay) {
   r.lastFetchAt = Date.now();
   for (const n of res.notes || []) notify(n.title, n.body);
   if (res.ok) {
+    const prevBal = r.data && r.data.balance ? r.data.balance.total : null;
+    const prevToday = r.data && r.data.summary ? r.data.summary.today : null;
+    const nextBal = res.data && res.data.balance ? res.data.balance.total : null;
+    const nextToday = res.data && res.data.summary ? res.data.summary.today : null;
+    const changed = r.status !== 'ok' || prevBal !== nextBal || prevToday !== nextToday;
     r.data = res.data;
     r.status = 'ok'; r.msg = '';
     config.snapshot[accNow.id] = res.data;
-    saveConfig();
+    if (changed) saveConfigAsync();   // 余额/消费没变就不频繁重写整份 config.json
     broadcast();
     return;
   }
@@ -1057,8 +1158,10 @@ function schedule() {
   const min = config.intervalMin > 0 ? config.intervalMin : 0;
   if (!config.accounts.some((a) => a.enabled !== false)) return;
   if (!min) return;
+  // 闲置/锁屏超过 5 分钟时拉长主周期（3× 上限 30 分钟），大幅削减深夜无意义的 SSH / CLI 冷启；解锁时会补刷
+  const effMin = isUserActive(300) ? min : Math.min(30, min * 3);
   const jitter = (Math.random() * 40 - 20) * 1000; // ±20s，避免整点齐射
-  timer = setTimeout(refresh, min * 60000 + jitter);
+  timer = setTimeout(refresh, effMin * 60000 + jitter);
 }
 
 /* ---------------- 托盘 ---------------- */
@@ -1520,7 +1623,7 @@ function bindIpc() {
   ipcMain.on('view:set', (_e, v) => {
     log('ipc view:set', v);
     setView(['capsule', 'dock', 'panel', 'settings'].includes(v) ? v : 'capsule');
-    setTimeout(applyTheme, 150); // 截屏采样移出展开/收起的关键路径
+    if (config.theme === 'auto') setTimeout(applyTheme, 150); // 截屏采样移出展开/收起的关键路径
   });
   // 面板 provider 页签：窗口高度可能与 chips 行有关，切完要重算尺寸
   ipcMain.on('tab:set', (_e, t) => {
@@ -1586,12 +1689,14 @@ function bindIpc() {
   const stopDrag = () => {
     if (!dragCtx) return;
     const timer0 = dragCtx.timer;
+    const watchdog0 = dragCtx.watchdog;
     const wasMoving = !dragCtx.pending && dragging;   // 点击（未越过死区）不该触发收尾动作
     const dirty = boxDirty;                           // 拖拽期间攒下的尺寸变化
     boxDirty = false;
     dragCtx = null;
     dragging = false;
     clearInterval(timer0);
+    if (watchdog0) clearInterval(watchdog0);
     if (!wasMoving || !win || win.isDestroyed()) return;   // 点击：位置没变，不必写盘
     // 松手时判定一次贴边（只在胶囊 / dock 上；面板、设置拖到哪儿就是哪儿）：
     // 判定用窗口当前矩形 —— 所在屏的左 / 右边缘按 workArea 算；两块屏之间的接缝同样算边
@@ -1620,7 +1725,7 @@ function bindIpc() {
     assertTopmost();
     // 落定后再采样背景，避免拖拽尾顿（desktopCapturer 截屏有开销）
     clearTimeout(themeDebounce);
-    themeDebounce = setTimeout(applyTheme, 350);
+    if (config.theme === 'auto') themeDebounce = setTimeout(applyTheme, 350);
   };
   ipcMain.on('win:drag-start', (_e, { gx, gy }) => {
     if (!win || win.isDestroyed()) return;
@@ -1636,16 +1741,16 @@ function bindIpc() {
       }),
       pending: true, idle: 0, lastX: wx, lastY: wy, diag: null,
       timer: setInterval(dragTick, DRAG_MS),
+      // 看门狗按需随拖拽启停（不再常驻每 120ms 空转唤醒主进程）
+      watchdog: setInterval(() => {
+        if (dragCtx && ++dragCtx.idle > 45) { log('拖拽心跳超时，强制结束'); stopDrag(); }
+      }, 120),
     };
     dragDiag = true;
     dragTick();
   });
   ipcMain.on('win:drag-move', () => { if (dragCtx) dragCtx.idle = 0; });
-  // 看门狗：渲染层崩了/事件断流也不会把窗口卡在拖拽态（idle 以节拍计数 → 600ms）
   ipcMain.on('win:drag-end', stopDrag);
-  setInterval(() => {
-    if (dragCtx && ++dragCtx.idle > 45) { log('拖拽心跳超时，强制结束'); stopDrag(); }
-  }, 120);
   ipcMain.on('ctx:menu', popupWindowMenu);
   ipcMain.on('tray:icon', (_e, url) => {
     if (typeof url === 'string' && url.startsWith('data:image/')) {
@@ -1684,6 +1789,7 @@ function bindIpc() {
   ipcMain.on('renderer:ready', (e) => {
     // 飞出窗的渲染层也发这一条：它只负责卡片，不能走主窗那套出场流程（会去动主窗的视图/主题/刷新）
     if (flyout && !flyout.isDestroyed() && e && e.sender === flyout.webContents) {
+      flyoutReady = true;
       log('flyout renderer:ready ✓');
       if (flyoutTarget) sendFlyoutTarget();   // 就绪前攒下的悬停目标补发一发
       return;
@@ -1728,8 +1834,7 @@ if (!gotLock) {
     if (!IS_PORTABLE) app.setLoginItemSettings({ openAtLogin: !!config.autoStart, args: ['--hidden'] });
     try { createWindow(); log('window created'); }
     catch (e) { log('FATAL createWindow:', e); }
-    try { createFlyout(); log('flyout created'); }   // 悬停详情窗：提前建好，悬停时量完尺寸就能出场
-    catch (e) { log('FATAL createFlyout:', e); }
+    // 飞出窗改为首次悬停贴边圆圈时按需懒创建（不在启动时常驻空耗 ~43MB 渲染进程）
     try { createTray(); log('tray created'); }
     catch (e) { log('FATAL createTray:', e); }
     try { bindIpc(); log('ipc bound'); } catch (e) { log('FATAL bindIpc:', e); }
@@ -1742,17 +1847,22 @@ if (!gotLock) {
       // 跨过显示器列表稳定期。第二次比第一次晚，是因为插拔事件本身也可能是错峰到达的
       for (const delay of [1500, 6000]) setTimeout(revalidateWindow, delay);
     });
-    // 锁屏期间同样会插拔（锁屏 → 拔屏 → 回家），解锁时补一次
-    powerMonitor.on('unlock-screen', () => setTimeout(revalidateWindow, 1200));
+    // 锁屏期间同样会插拔（锁屏 → 拔屏 → 回家），解锁时补一次；闲置拉长过轮询且数据已过周期时顺带补刷
+    powerMonitor.on('unlock-screen', () => {
+      setTimeout(revalidateWindow, 1200);
+      if (config.intervalMin > 0 && Date.now() - lastRefreshAt >= config.intervalMin * 60000) {
+        setTimeout(() => refresh(), 2000);
+      }
+    });
 
-    // 置顶看门狗：每 5 秒重申一次，覆盖其他置顶窗口的挤压
-    setInterval(assertTopmost, 5000);
+    // 置顶看门狗：每 5 秒重申一次，覆盖其他置顶窗口的挤压（闲置/锁屏时不空转 Win32 调用）
+    setInterval(() => { if (isUserActive()) assertTopmost(); }, 5000);
     win.on('show', assertTopmost);
 
-    // 背景明暗巡逻：浮窗不动、底下窗口切换（深↔浅）也要跟着换肤；拖拽中不采样。
+    // 背景明暗巡逻：浮窗不动、底下窗口切换（深↔浅）也要跟着换肤；拖拽中与闲置/锁屏时不采样。
     // 桌面截屏是常驻进程里最重的原生调用：用户离开 / 锁屏时没人看挂件，不必采
     setInterval(() => {
-      if (!dragging && powerMonitor.getSystemIdleState(120) === 'active') applyTheme();
+      if (!dragging && config.theme === 'auto' && isUserActive()) applyTheme();
     }, 60000);
     logMemory();
     setInterval(logMemory, MEM_LOG_MS);
@@ -1775,9 +1885,13 @@ if (!gotLock) {
 }
 
 app.on('before-quit', () => {
+  cancelFlyoutIdle();
   if (win && !win.isDestroyed()) {
     config.pos = { x: win.getPosition()[0], y: win.getPosition()[1] };
     config.view = config.dock ? 'dock' : 'capsule';   // 收起态：贴边记忆在 config.dock 里
     saveConfig();
+  } else if (configDirty) {
+    saveConfig();
   }
+  if (dsHistoryDirty) saveDsHistory();
 });

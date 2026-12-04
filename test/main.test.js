@@ -19,6 +19,9 @@ const { spawnSync } = require('child_process');
 const dockGeo = require('../lib/dock');
 
 const CWD = path.join(__dirname, '..');
+// 飞出窗闲置回收测试阈值：默认 5 分钟，测试里压到 1200ms（大于 dragWindowTo 800ms 钳制超时）以便确定性验证回收与重建
+if (!process.env.QD_FLYOUT_IDLE_MS) process.env.QD_FLYOUT_IDLE_MS = '1200';
+
 // GLM_TEST_BOOT=<目录> 时进入「子进程模拟重启」模式：直接用那个 userData 跑一次（见 bootOnly）
 const USERDATA = process.env.GLM_TEST_BOOT || fs.mkdtempSync(path.join(os.tmpdir(), 'glm-main-test-'));
 const posted = [];        // 主进程推给渲染层的状态
@@ -33,10 +36,12 @@ let trayTip = '';
 // 飞出窗（贴边悬停详情）：与主窗分开记账 —— 两个窗口的 bounds / 显隐 / 收发的消息互不串
 let flyoutOpts = null;     // 飞出窗构造参数
 let flyoutStub = null;     // 飞出窗桩（showInactive / hide / destroy 计数）
+let flyoutCreateCount = 0; // 飞出窗累计创建次数（验懒创建与闲置回收后重建）
 let flyoutLoaded = null;   // 飞出窗 loadFile 的参数（file + query）
 let flyoutBounds = { x: 0, y: 0, width: 350, height: 300 };
 const flyoutHandlers = {}; // 飞出窗注册的事件回调（'closed'）
 const flyoutSent = {};     // 推给飞出窗的消息：{ [channel]: [payload…] }
+let idleState = 'active';  // powerMonitor.getSystemIdleState 返回值（测试空闲/锁屏守卫用）
 // 主屏工作区：测试可临时改小，模拟「扩展屏被拔掉、只剩一块小屏」（拔屏瞬间的列表就是这副样子）
 let primaryWA = { x: 0, y: 0, width: 1920, height: 1040 };
 // 附加屏（并排 / 拔掉都靠它增删）：主进程三个显示器入口读的是同一份列表
@@ -124,6 +129,7 @@ const electronStub = {
   // 第二个窗口（飞出窗）靠 focusable:false 认出来 —— 那是它唯一的、也是工单要求的标记
   BrowserWindow: function (o) {
     if (o && o.focusable === false) {
+      flyoutCreateCount++;
       flyoutOpts = o;
       flyoutStub = mkFlyoutWindow();
       return flyoutStub;
@@ -156,7 +162,7 @@ const electronStub = {
     getCursorScreenPoint: () => cursor,
     on: (e, fn) => { (screenHandlers[e] = screenHandlers[e] || []).push(fn); },
   },
-  powerMonitor: { on: (e, fn) => { (powerHandlers[e] = powerHandlers[e] || []).push(fn); }, getSystemIdleState: () => 'active' },
+  powerMonitor: { on: (e, fn) => { (powerHandlers[e] = powerHandlers[e] || []).push(fn); }, getSystemIdleState: () => idleState },
   desktopCapturer: { getSources: async () => { captureCalls++; if (captureGate) await captureGate.promise; return []; } },
   clipboard: { readText: () => '' },
   // 只放行两家官方域名：测试里出现别的域名说明代码写错了
@@ -877,23 +883,28 @@ async function bootOnly(dir) {
     const logTxt = fs.readFileSync(path.join(USERDATA, 'main.log'), 'utf8');
     t('启动时写一条内存基线：按进程类型列出工作集 / 私有，同类型用 + 连',
       /内存\(工作集\/私有 MB\) · Browser 200\/100 · Tab 50\/30\+40\/20 · 主进程 JS 堆 \d+ 外部 \d+ · 累计截屏 \d+ 次/.test(logTxt));
+
+    // 空闲/锁屏期间刷新不触发截屏（避免深夜每 5 分钟空转 DXGI 抓屏）
+    idleState = 'locked';
+    const beforeIdle = captureCalls;
+    // 用 resume → refresh 路径太慢（5s），直接切非 auto → auto 会进 saveGlobal；测 refresh 路径可用 unlock-screen/refresh
+    // 这里直接验证 cfg:save theme:'dark' 后切 view 不截屏，再切回 'auto'
+    await call('cfg:save', { theme: 'dark' });
+    await call('view:set', 'capsule');
+    await wait(200);
+    t('非 auto 主题切视图不触发截屏', captureCalls === beforeIdle, captureCalls - beforeIdle);
+    await call('cfg:save', { theme: 'auto' });
+    await wait(30);
+    idleState = 'active';
   }
 
-  console.log('\n贴边悬停飞出窗（dock:hover → flyout）:');
-  const fxShown = () => (flyoutStub ? flyoutStub.shownInactive : -1);
-  const fxHidden = () => (flyoutStub ? flyoutStub.hidden : -1);
+  console.log('\n贴边悬停飞出窗（dock:hover → flyout 懒创建 / 悬停 / 闲置回收）:');
+  const fxShown = () => (flyoutStub ? flyoutStub.shownInactive : 0);
+  const fxHidden = () => (flyoutStub ? flyoutStub.hidden : 0);
   const fxLastTarget = () => (flyoutSent['flyout:target'] || []).slice(-1)[0];
 
-  t('飞出窗已建好（透明 / 无框 / 不可调 / 无任务栏 / 无阴影 / 不抢焦点 / 同一 preload）',
-    !!flyoutStub && !!flyoutOpts
-    && flyoutOpts.show === false && flyoutOpts.transparent === true && flyoutOpts.frame === false
-    && flyoutOpts.resizable === false && flyoutOpts.skipTaskbar === true && flyoutOpts.hasShadow === false
-    && flyoutOpts.focusable === false
-    && /preload\.js$/.test(flyoutOpts.webPreferences.preload), JSON.stringify(flyoutOpts));
-  t('飞出窗加载 index.html（?flyout=1 进卡片模式）',
-    !!flyoutLoaded && /index\.html$/.test(flyoutLoaded.file)
-    && !!flyoutLoaded.opts && !!flyoutLoaded.opts.query && flyoutLoaded.opts.query.flyout === '1',
-    JSON.stringify(flyoutLoaded));
+  t('首次悬停前不预创建飞出窗（省去常驻的第二渲染进程 ~43MB）',
+    flyoutCreateCount === 0 && flyoutStub === null, String(flyoutCreateCount));
 
   // 前面「取消贴边」的右键菜单用例没有模拟「菜单关闭」：原生菜单关闭时一定会回调，桩里得手动补一发，
   // 否则 menuOpen 一直是 true —— 按约定那时详情窗不许出场，后面的悬停用例就全被挡住
@@ -913,10 +924,20 @@ async function bootOnly(dir) {
   const fxAcc = fxAccs[0].id;
   const fxAccB = fxAccs[1].id;
 
-  // ① 贴右：悬停圆圈 + 目标实测尺寸 → 卡片出现在 dock 左边 8 DIP，纵向以圆心为中心
+  // ① 贴右：悬停圆圈 → 按需懒创建飞出窗 + 目标实测尺寸 → 卡片出现在 dock 左边 8 DIP，纵向以圆心为中心
   const n1 = fxShown();
   call('dock:hover', { accId: fxAcc, cy: 100 });
   await wait(60);
+  t('首次 dock:hover 按需建好飞出窗（透明 / 无框 / 不可调 / 无任务栏 / 无阴影 / 不抢焦点 / 同一 preload）',
+    flyoutCreateCount === 1 && !!flyoutStub && !!flyoutOpts
+    && flyoutOpts.show === false && flyoutOpts.transparent === true && flyoutOpts.frame === false
+    && flyoutOpts.resizable === false && flyoutOpts.skipTaskbar === true && flyoutOpts.hasShadow === false
+    && flyoutOpts.focusable === false
+    && /preload\.js$/.test(flyoutOpts.webPreferences.preload), JSON.stringify(flyoutOpts));
+  t('飞出窗加载 index.html（?flyout=1 进卡片模式）',
+    !!flyoutLoaded && /index\.html$/.test(flyoutLoaded.file)
+    && !!flyoutLoaded.opts && !!flyoutLoaded.opts.query && flyoutLoaded.opts.query.flyout === '1',
+    JSON.stringify(flyoutLoaded));
   t('只有悬停、还没有实测尺寸：先不出场', fxShown() === n1, String(fxShown()));
   call('flyout:size', { w: 350, h: 300, pid: 'glm', accId: fxAcc });
   await wait(60);
@@ -1081,7 +1102,23 @@ async function bootOnly(dir) {
     && flyoutBounds.y + flyoutBounds.height / 2 === windowBounds.y + 90,
     JSON.stringify([flyoutBounds, fxShown()]));
 
-  // ⑦ 主窗 closed：飞出窗一起销毁（不留孤儿窗）
+  // ⑦ 飞出窗隐藏闲置超时自动销毁释放内存，下次悬停再按需重建
+  const oldFlyout = flyoutStub;
+  call('dock:hover', null);
+  await wait(300);            // 满 250ms 隐藏
+  t('（前置）离开后已隐藏', oldFlyout.visible === false && oldFlyout.destroyed === false);
+  await wait(1350);           // 超过 QD_FLYOUT_IDLE_MS (1200ms) → 自动销毁
+  t('飞出窗隐藏闲置超时后自动销毁释放进程内存', oldFlyout.destroyed === true, String(oldFlyout.destroyed));
+  call('dock:hover', { accId: fxAcc, cy: 90 });
+  await wait(30);
+  t('闲置销毁后再次悬停 → 按需重建新飞出窗（未报尺寸前先不出场）',
+    flyoutCreateCount === 2 && flyoutStub !== oldFlyout && !flyoutStub.destroyed && !flyoutStub.visible,
+    String(flyoutCreateCount));
+  call('flyout:size', { w: 350, h: 300, pid: 'glm', accId: fxAcc });
+  await wait(30);
+  t('重建后拿到尺寸正常出场', flyoutStub.visible === true, String(flyoutStub.visible));
+
+  // ⑧ 主窗 closed：飞出窗一起销毁（不留孤儿窗）
   if (mainHandlers.closed) mainHandlers.closed();
   t('主窗 closed → 飞出窗一起销毁', !!flyoutStub && flyoutStub.destroyed === true);
 

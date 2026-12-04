@@ -1,7 +1,7 @@
 {
   "name": "quotadock",
   "productName": "QuotaDock",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Desktop AI quota & balance widget for GLM Coding Plan, DeepSeek, Volcengine Ark, OpenAI Codex, and Google Gemini (Antigravity)",
   "main": "main.js",
   "author": "liuxsh9",

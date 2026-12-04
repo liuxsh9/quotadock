@@ -1652,7 +1652,7 @@ with sync_playwright() as p:
     pg.wait_for_timeout(150)
     t("Codex 收掉后胶囊回到两列", pg.locator("#capsule .cap-grp").count() == 2)
 
-    print("Gemini（Antigravity 套餐：5h + 周 + 另一模型组进脚注）:")
+    print("Gemini（Antigravity 套餐：5h + 周 + 另一模型组完整进度条区）:")
     pg.evaluate("""() => {
       const s = window.__state, H = 3600e3, D = 86400e3, NOW = Date.now();
       const none = (lenMs) => ({ known: false, percent: 0, used: null, total: null, remaining: null,
@@ -1660,14 +1660,19 @@ with sync_playwright() as p:
       s.view = 'capsule';
       s.providers.gemini = { name: 'Gemini（Antigravity 套餐）', tab: 'Gemini', tier: 'low',
         accounts: [{ id: 'gm1', name: 'Gemini', enabled: true, status: 'ok', msg: '', lastFetchAt: NOW, tier: 'low',
-          data: { group: 'gemini', groupName: 'Gemini Models', level: null, source: 'local', sshHost: null, reached: false, fetchedAt: NOW,
+          data: { group: 'gemini', groupName: 'Gemini Models',
+                  groupDescription: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+                  level: null, source: 'local', sshHost: null, reached: false, fetchedAt: NOW,
                   five: { known: true, percent: 50, used: null, total: null, remaining: null,
                           nextResetTime: NOW + 3.5 * H, windowStart: NOW - 1.5 * H, windowMs: 5 * H },
                   week: { known: true, percent: 21, used: null, total: null, remaining: null,
                           nextResetTime: NOW + 6 * D, windowStart: NOW - 1 * D, windowMs: 7 * D },
                   month: none(30 * D),
-                  extras: [{ name: 'Claude and GPT models', shortName: 'Claude/GPT', description: 'Claude Opus 5.5',
-                             five: { known: true, percent: 10 }, week: { known: true, percent: 5 }, month: none(30 * D), reached: false }] } }],
+                  extras: [{ name: 'Claude and GPT models', shortName: 'Claude/GPT',
+                             description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+                             five: { known: true, percent: 0, nextResetTime: null, windowStart: null, windowMs: 5 * H },
+                             week: { known: true, percent: 85, nextResetTime: NOW + 4 * D, windowStart: NOW - 3 * D, windowMs: 7 * D },
+                             month: none(30 * D), reached: false }] } }],
         activeId: 'gm1' };
       s.config.accounts.push({ id: 'gm1', provider: 'gemini', name: 'Gemini', enabled: true,
         creds: { source: { set: true, tail: 'local', value: 'local' }, group: { set: true, tail: 'gemini', value: 'gemini' },
@@ -1686,11 +1691,42 @@ with sync_playwright() as p:
       }""") is True)
     pg.evaluate("() => { window.__state.config.panelTab = 'gemini'; window.__state.view = 'panel'; window.__cb(window.__state); }")
     pg.wait_for_timeout(250)
-    t("面板显示 5h 与周两块（月藏掉）",
+    fit_panel(pg)
+    pg.wait_for_timeout(120)
+    t("面板显示主组 5h 与周两块（月藏掉）",
       pg.locator("#panel .pane-gemini .blk-q:not([hidden])").count() == 2
       and pg.text_content("#panel .pane-gemini [data-win='five'] .pv") == "50"
       and pg.text_content("#panel .pane-gemini [data-win='week'] .pv") == "21")
-    t("脚注附带另一模型组（Claude/GPT）摘要", "Claude/GPT：5h 10% · 周 5%" in pg.text_content("#panel .pane-gemini .notetxt"))
+    t("主组头部标出 Gemini 与模型清单（自动去掉英文前缀）",
+      pg.locator("#panel .pane-gemini .qhead:not([hidden])").count() == 1
+      and pg.text_content("#panel .pane-gemini .qh-name") == "Gemini"
+      and pg.text_content("#panel .pane-gemini .qh-desc") == "Gemini 4 Neon, Gemini 4 Carbon",
+      repr(pg.text_content("#panel .pane-gemini .qhead")))
+    t("额外模型组（Claude/GPT）以进度条区展示，含模型清单与 5h/周两条进度条",
+      pg.locator("#panel .pane-gemini .blk-extras:not([hidden]) .ex-row").count() == 2
+      and pg.text_content("#panel .pane-gemini .ex-name") == "Claude/GPT"
+      and pg.text_content("#panel .pane-gemini .ex-desc") == "Claude Opus 5.5, Claude Sonnet 5.5"
+      and pg.text_content("#panel .pane-gemini [data-ex-win='five'] .ex-pct b") == "0"
+      and pg.text_content("#panel .pane-gemini [data-ex-win='week'] .ex-pct b") == "85")
+    t("额外模型组各行档位色独立（主组 low，Claude 周 85% 按当前阈值独立判档）与未计窗态",
+      pg.get_attribute("#panel .pane-gemini [data-ex-win='week']", "data-tier")
+      == pg.evaluate("GLMFMT.tierOf(85, window.__state.config.warnThreshold)")
+      and pg.get_attribute("#panel .pane-gemini [data-ex-win='week']", "data-tier") != "low"
+      and pg.get_attribute("#panel .pane-gemini [data-ex-win='five']", "data-tier") == "low"
+      and "未计窗" in pg.text_content("#panel .pane-gemini [data-ex-win='five'] .ex-cd")
+      and pg.evaluate("document.querySelector('#panel .pane-gemini [data-ex-win=\"five\"] .ex-bar').classList.contains('no-pace')")
+      and "天" in pg.text_content("#panel .pane-gemini [data-ex-win='week'] .ex-cd"))
+    pg.locator("#panel .pane-gemini [data-ex-win='week'] .ex-bar").hover()
+    pg.wait_for_timeout(80)
+    t("悬停额外模型组进度条弹出预期解释气泡",
+      "预期" in pg.locator("#panel .pane-gemini [data-ex-win='week'] .ptip.show").inner_text())
+    t("额外模型组已由进度条展示，脚注不再重复堆叠单行小字",
+      "Claude/GPT" not in pg.text_content("#panel .pane-gemini .notetxt"))
+    t("面板高度自动包住额外模型组进度条（底部不裁切）", pg.evaluate("""() => {
+        const card = document.querySelector('#panel').getBoundingClientRect();
+        const note = document.querySelector('#panel .pane-gemini .blk-note').getBoundingClientRect();
+        return note.bottom <= card.bottom + 1;
+      }"""))
     t("GLMLOGOS 含 gemini 图标", pg.evaluate("Boolean(window.GLMLOGOS && window.GLMLOGOS.gemini && window.GLMLOGOS.gemini.includes('<svg'))"))
     # 还原现场：后面的用例按「两家」数列数
     pg.evaluate("""() => {
@@ -2401,6 +2437,96 @@ with sync_playwright() as p:
       (fx.evaluate("window.__activated") or {}).get("id") == "d2" and
       fx.evaluate("window.__activated.provider") == "deepseek",
       str(fx.evaluate("window.__activated")))
+
+    print("运行时性能与资源优化回归（防重复监听 / 托盘签名缓存 / 动画按可见页签启用 / 懒绘制气泡）:")
+    # 1. drawTray 签名缓存：相同状态反复推送不会重复调用 trayIcon / 重建 PNG
+    pg.evaluate("""() => {
+      window.__trayCount = 0;
+      const orig = window.glm.trayIcon;
+      window.glm.trayIcon = (u) => { window.__trayCount++; orig(u); };
+      for (let i = 0; i < 5; i++) window.__cb(window.__state);
+    }""")
+    t("托盘图标状态未变时不重复重绘/推送", pg.evaluate("window.__trayCount") == 0,
+      str(pg.evaluate("window.__trayCount")))
+
+    # 2. sheen 动画只在当前可见页签（.pane.on）运行，隐藏页签不空耗 GPU 合成帧
+    push(pg, view="panel")
+    pg.evaluate("() => { window.__state.config.panelTab = 'glm'; window.__cb(window.__state); }")
+    pg.wait_for_timeout(80)
+    anim_glm = pg.evaluate("getComputedStyle(document.querySelector('#panel .pane-glm .pbar i'), '::after').animationName")
+    t("当前可见页签（.pane.on）正常保留 sheen 扫光动画", anim_glm == "sheen", str(anim_glm))
+    pg.evaluate("() => { window.__state.config.panelTab = 'deepseek'; window.__cb(window.__state); }")
+    pg.wait_for_timeout(80)
+    anim_glm_hidden = pg.evaluate("getComputedStyle(document.querySelector('#panel .pane-glm .pbar i'), '::after').animationName")
+    t("切走后隐藏页签停止 sheen 动画（省 GPU 合成）", anim_glm_hidden == "none", str(anim_glm_hidden))
+
+    # 3. 胶囊 provider 列表反复增删重排后，滚轮事件不重复叠加（一次滚轮只触发一次 accActivate）
+    pg.evaluate("""() => {
+      const s = window.__state;
+      s.view = 'capsule';
+      s.config.capsuleLayout = 'switch';
+      // 反复删/加 deepseek 迫使 renderCapsule 多次重排复用 cap-glm 节点
+      const dsBak = JSON.parse(JSON.stringify(s.providers.deepseek));
+      for (let i = 0; i < 3; i++) {
+        delete s.providers.deepseek;
+        window.__cb(s);
+        s.providers.deepseek = JSON.parse(JSON.stringify(dsBak));
+        window.__cb(s);
+      }
+      window.__actCount = 0;
+      const origAct = window.glm.accActivate;
+      window.glm.accActivate = async (p) => { window.__actCount++; return origAct(p); };
+      const col = document.querySelector('#capsule .cap-glm');
+      col.dispatchEvent(new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true }));
+    }""")
+    pg.wait_for_timeout(100)
+    t("provider 多次重排后胶囊滚轮只触发 1 次切换（无监听器重复叠加）",
+      pg.evaluate("window.__actCount") == 1, str(pg.evaluate("window.__actCount")))
+
+    # 4. 懒绘制 .ptip：隐藏的新建 pane 未悬停前不提前渲染气泡，悬停后立刻填充并定位
+    fx.evaluate("() => { window.__fxCb({ pid: 'glm', accId: 'a1', side: 'right' }); }")
+    fx.wait_for_timeout(100)
+    fx.evaluate("() => { document.querySelectorAll('#flyout .pane-glm .ptip').forEach(el => { el.innerHTML = ''; el._lastHtml = ''; el.classList.remove('show'); }); }")
+    fx.wait_for_timeout(1200)   # 跨过一次 1s tick：未悬停时不应重写 innerHTML
+    t("未悬停时每秒 tick 不重写隐藏 .ptip 的 innerHTML",
+      fx.evaluate("document.querySelector('#flyout .pane-glm .ptip').innerHTML") == "",
+      repr(fx.evaluate("document.querySelector('#flyout .pane-glm .ptip').innerHTML")))
+    fx.locator("#flyout .pane-glm .pbar").first.hover()
+    fx.wait_for_timeout(100)
+    t("悬停进度条后懒绘制 .ptip 立即显示完整内容",
+      "预期" in fx.locator("#flyout .pane-glm .ptip.show").first.inner_text(),
+      repr(fx.evaluate("document.querySelector('#flyout .pane-glm .ptip').innerHTML")))
+
+    # 5. 贴边圆圈悬停飞出卡片（#flyout）展示 Gemini + Claude/GPT 进度条区并自动上报更高尺寸
+    fx.evaluate("""() => {
+      const s = window.__state, H = 3600e3, D = 86400e3, NOW = Date.now();
+      const none = (lenMs) => ({ known: false, percent: 0, used: null, total: null, remaining: null,
+        nextResetTime: null, windowStart: null, windowMs: lenMs });
+      s.providers.gemini = { name: 'Gemini（Antigravity 套餐）', tab: 'Gemini', tier: 'low',
+        accounts: [{ id: 'gm1', name: 'Gemini', enabled: true, status: 'ok', msg: '', lastFetchAt: NOW, tier: 'low',
+          dock: { metric: 'both', budget: null, show: null },
+          data: { group: 'gemini', groupName: 'Gemini Models',
+                  groupDescription: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+                  level: null, source: 'ssh', sshHost: 'devbox', reached: false, fetchedAt: NOW,
+                  five: { known: true, percent: 12, nextResetTime: NOW + 4 * H, windowStart: NOW - H, windowMs: 5 * H },
+                  week: { known: true, percent: 37, nextResetTime: NOW + 5 * D, windowStart: NOW - 2 * D, windowMs: 7 * D },
+                  month: none(30 * D),
+                  extras: [{ name: 'Claude and GPT models', shortName: 'Claude/GPT',
+                             description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+                             five: { known: true, percent: 25, nextResetTime: NOW + 3 * H, windowStart: NOW - 2 * H, windowMs: 5 * H },
+                             week: { known: true, percent: 40, nextResetTime: NOW + 4 * D, windowStart: NOW - 3 * D, windowMs: 7 * D },
+                             month: none(30 * D), reached: false }] } }],
+        activeId: 'gm1' };
+      window.__cb(s);
+      window.__fxCb({ pid: 'gemini', accId: 'gm1', side: 'left' });
+    }""")
+    fx.wait_for_timeout(150)
+    t("飞出卡片同样渲染 Claude/GPT 完整进度条区并自动上报匹配高度",
+      fx.locator("#flyout .pane-gemini .blk-extras:not([hidden]) .ex-row").count() == 2
+      and fx.text_content("#flyout .pane-gemini .ex-name") == "Claude/GPT"
+      and fx.text_content("#flyout .pane-gemini [data-ex-win='five'] .ex-pct b") == "25"
+      and fx.evaluate("window.__flyoutSize && window.__flyoutSize.pid === 'gemini' && window.__flyoutSize.h >= Math.ceil(document.querySelector('#flyout').getBoundingClientRect().height) + 24"),
+      str(fx.evaluate("window.__flyoutSize")))
 
     b.close()
 

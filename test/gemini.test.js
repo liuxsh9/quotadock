@@ -137,9 +137,10 @@ const okExec = (body = usageBody()) => async () => ({
     && G.slotOf({}) === null);
 
   const n1 = G.normalize(usageBody(), NOW, 'gemini');
-  t('默认盯 Gemini 组：remaining_fraction 转成已用百分比（5h=50%, week=21%）',
+  t('默认盯 Gemini 组：remaining_fraction 转成已用百分比（5h=50%, week=21%），透传主组模型说明',
     n1.group === 'gemini' && n1.level === null && n1.five.known && n1.five.percent === 50
-    && n1.week.known && n1.week.percent === 21 && !n1.month.known, j(n1));
+    && n1.week.known && n1.week.percent === 21 && !n1.month.known
+    && /Gemini 4 Neon/.test(n1.groupDescription || ''), j(n1));
   t('重置时间正常换算，windowStart = reset − 窗口长度',
     n1.five.nextResetTime === NOW + 3.5 * H && n1.five.windowStart === NOW + 3.5 * H - 5 * H
     && n1.week.nextResetTime === NOW + 6 * DAY + 17 * H && n1.week.windowStart === NOW + 6 * DAY + 17 * H - 7 * DAY);

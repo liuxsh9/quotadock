@@ -195,12 +195,13 @@ const OK_BODY = {
   const NOW = new Date('2026-09-14T20:00:00+08:00').getTime();
   const at = (daysAgo, hour) => new Date(new Date('2026-09-14T00:00:00+08:00').getTime() - daysAgo * D + (hour || 12) * 3600e3).getTime();
   t('dayKey 按本机时区', () => assert.strictEqual(dayKey(NOW), '2026-09-14'));
-  t('样本抽稀：同值轮询不落盘，跨天首条保留', () => {
+  t('样本抽稀：同值轮询不落盘（返回原引用），跨天首条保留', () => {
     let s = [];
     s = appendSample(s, at(1, 10), 100);
-    s = appendSample(s, at(1, 11), 100);   // 无变化 → 丢
-    s = appendSample(s, at(1, 12), 98);    // 有变化 → 留
-    s = appendSample(s, at(0, 9), 98);     // 无变化但跨天 → 留
+    const sameRef = appendSample(s, at(1, 11), 100);   // 无变化 → 丢，且返回原引用供调用方跳过写盘
+    assert.strictEqual(sameRef, s);
+    s = appendSample(sameRef, at(1, 12), 98);          // 有变化 → 留
+    s = appendSample(s, at(0, 9), 98);                 // 无变化但跨天 → 留
     assert.strictEqual(s.length, 3);
   });
   t('消费归到后一个样本所在日', () => {

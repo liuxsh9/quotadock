@@ -32,6 +32,8 @@ const FLYOUT = location.search.includes('flyout=1');
 
 let st = null;
 let lastTrayUrl = '';
+let lastTraySig = '';
+let trayCanvas = null;
 let refreshing = false;
 let shownZoom = 1;
 let zoomTipTimer = 0;
@@ -275,7 +277,6 @@ function renderCapsule(s) {
       const w = widgets.get(pid);
       if (w) cap.insertBefore(w.capsule.el, hint);
     }
-    bindCapsuleWheel(s);
   }
   for (const pid of ids) {
     const w = widgets.get(pid);
@@ -289,20 +290,6 @@ function renderCapsule(s) {
 function switchableAccs(pid) {
   const prov = st && st.providers[pid];
   return prov ? prov.accounts.filter((a) => a.enabled !== false) : [];
-}
-
-/** 胶囊列上的滚轮：多账户时循环切换该 provider 的当前账户（不想开菜单时的快手势） */
-function bindCapsuleWheel(s) {
-  const cap = $('#capsule');
-  cap.querySelectorAll('.cap-grp[data-pid]').forEach((col) => {
-    const pid = col.dataset.pid;
-    col.addEventListener('wheel', (e) => {
-      if (e.ctrlKey) return;
-      if (switchableAccs(pid).length < 2) return;   // 没得切就别吃掉滚轮
-      e.preventDefault();
-      cycleAccount(pid, e.deltaY > 0 ? 1 : -1);
-    }, { passive: false });
-  });
 }
 
 async function cycleAccount(pid, dir) {
@@ -609,7 +596,18 @@ const BUDGET_METRIC = new Set(['deepseek']);
 let fxTarget = null;           // 最近一次 flyout:target 载荷 { pid, accId, side }；null = 无目标
 let fxKey = '';                // 已渲染目标的指纹（pid:accId）；主进程每次悬停都会推，没变就不重画
 let fxReady = false;           // 卡片里有内容（没内容时量出来的尺寸不作数）
+let fxTickTimer = 0;           // 飞出卡片的秒级倒计时定时器：只在有目标显示时运行，收起即停
 const fxPanes = new Map();     // pid → 飞出窗自己的 pane 实例（缓存，换回来不必重建）
+
+/** 飞出窗秒级定时器随目标启停：隐藏时零唤醒 */
+function syncFlyoutTimer() {
+  if (fxTarget && fxReady) {
+    if (!fxTickTimer) fxTickTimer = setInterval(flyoutTick, 1000);
+  } else if (fxTickTimer) {
+    clearInterval(fxTickTimer);
+    fxTickTimer = 0;
+  }
+}
 
 /** 头部一行：GLM · 主号 · 5h 41%（与圆圈同一份 cellOf：DeepSeek 选了金额就写金额；双环补上周） */
 function fxTitle(pid, acc, prov) {
@@ -647,6 +645,7 @@ function renderFlyout(force) {
     fxReady = false;
     head.hidden = true;
     body.replaceChildren();
+    syncFlyoutTimer();
     return;
   }
   head.hidden = false;
@@ -663,6 +662,7 @@ function renderFlyout(force) {
   inst.update(ctx);
   if (inst.tick) inst.tick(ctx);
   fxReady = true;
+  syncFlyoutTimer();
   syncFlyoutSize(force);
 }
 
@@ -983,23 +983,31 @@ async function saveSettings() {
 
 /* ---------- 托盘动态图标（32px 画布 → dataURL → 主进程） ---------- */
 function drawTray() {
-  const c = document.createElement('canvas');
-  c.width = c.height = 32;
-  const g = c.getContext('2d');
-  g.fillStyle = '#14161f';
-  g.beginPath();
-  g.roundRect ? g.roundRect(1, 1, 30, 30, 8) : g.rect(1, 1, 30, 30);
-  g.fill();
   const tier = (st && st.worstTier) || 'low';
-  const color = { low: '#22d3ee', mid: '#fbbf24', high: '#f87171' }[tier];
   // 档位型 provider（配额概念）画占用环；只有余额型 provider 时画实心点
   const ringPid = st ? providerIds(st).find((pid) => {
     const meta = PROV.byId(pid);
     return meta && meta.accentMode === 'tier';
   }) : null;
   const ringAcc = ringPid ? activeAccOf(st, ringPid) : null;
+  const p = ringAcc ? (ringAcc.status === 'expired' ? 100 : (ringAcc.data ? ringAcc.data.five.percent : 0)) : -1;
+  // 先比对视觉签名：未变直接早退，省去每次广播重建 Canvas + PNG 编码开销
+  const sig = `${tier}:${p}`;
+  if (sig === lastTraySig) return;
+  lastTraySig = sig;
+
+  if (!trayCanvas) {
+    trayCanvas = document.createElement('canvas');
+    trayCanvas.width = trayCanvas.height = 32;
+  }
+  const g = trayCanvas.getContext('2d');
+  g.clearRect(0, 0, 32, 32);
+  g.fillStyle = '#14161f';
+  g.beginPath();
+  g.roundRect ? g.roundRect(1, 1, 30, 30, 8) : g.rect(1, 1, 30, 30);
+  g.fill();
+  const color = { low: '#22d3ee', mid: '#fbbf24', high: '#f87171' }[tier];
   if (ringAcc) {
-    const p = ringAcc.status === 'expired' ? 100 : (ringAcc.data ? ringAcc.data.five.percent : 0);
     g.strokeStyle = 'rgba(255,255,255,.12)';
     g.lineWidth = 4.5;
     g.beginPath(); g.arc(16, 16, 10.5, 0, Math.PI * 2); g.stroke();
@@ -1011,7 +1019,7 @@ function drawTray() {
     g.fillStyle = color;
     g.beginPath(); g.arc(16, 16, 7, 0, Math.PI * 2); g.fill();
   }
-  const url = c.toDataURL('image/png');
+  const url = trayCanvas.toDataURL('image/png');
   if (url !== lastTrayUrl) { lastTrayUrl = url; api.trayIcon(url); }
 }
 
@@ -1116,19 +1124,22 @@ function expandTarget() {
   return expired ? 'settings' : 'panel';
 }
 
-/* ---------- 每秒：各 pane 的倒计时/配速 ---------- */
+/* ---------- 每秒：仅更新当前可见视图的倒计时/配速（贴边/设置态零 DOM 操作） ---------- */
 function tickPanes() {
   if (!st) return;
-  for (const pid of providerIds(st)) {
-    const w = widgets.get(pid);
-    if (w && w.pane.tick) w.pane.tick(paneCtx(st, pid, pid === st.config.panelTab));
+  if (st.view === 'panel') {
+    const tabPid = st.config && st.config.panelTab;
+    const w = tabPid ? widgets.get(tabPid) : null;
+    if (w && w.pane.tick) w.pane.tick(paneCtx(st, tabPid, true));
+    return;
   }
-  // 胶囊列的幽灵/亮线也随秒走
-  for (const pid of providerIds(st)) {
-    const w = widgets.get(pid);
-    if (w) w.capsule.update(paneCtx(st, pid, false));
+  if (st.view === 'capsule') {
+    for (const pid of providerIds(st)) {
+      const w = widgets.get(pid);
+      if (w) w.capsule.update(paneCtx(st, pid, false));
+    }
+    syncCapsuleSize();
   }
-  syncCapsuleSize();
 }
 
 function bind() {
@@ -1147,6 +1158,16 @@ function bind() {
 
   $('#capsule').addEventListener('contextmenu', (e) => { e.preventDefault(); api.ctxMenu(); });
   $('#capsule').addEventListener('dblclick', (e) => e.preventDefault());
+  // 胶囊列滚轮切换账户：事件委托挂一次，provider 增删重排时不会重复叠加监听器
+  $('#capsule').addEventListener('wheel', (e) => {
+    if (e.ctrlKey) return;
+    const col = e.target && e.target.closest ? e.target.closest('.cap-grp[data-pid]') : null;
+    if (!col) return;
+    const pid = col.dataset.pid;
+    if (switchableAccs(pid).length < 2) return;   // 没得切就别吃掉滚轮
+    e.preventDefault();
+    cycleAccount(pid, e.deltaY > 0 ? 1 : -1);
+  }, { passive: false });
   $('#dock').addEventListener('contextmenu', (e) => { e.preventDefault(); api.ctxMenu(); });
 
   $('#refBtn2').addEventListener('click', (e) => { e.stopPropagation(); refresh(); });
@@ -1215,7 +1236,6 @@ async function initFlyout() {
   applyState(await api.getState());
   if (api.onFlyoutTarget) api.onFlyoutTarget(setFlyoutTarget);
   api.ready();
-  setInterval(flyoutTick, 1000);
   console.info('GLM_APP flyout booted');
 }
 
